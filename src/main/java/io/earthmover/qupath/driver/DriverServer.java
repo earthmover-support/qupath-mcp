@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import org.eclipse.jetty.http.HttpStatus;
@@ -52,7 +53,13 @@ class DriverServer {
         this.port = port;
     }
 
-    record Evaluation(boolean ok, String result, String output, String error) {}
+    record Evaluation(boolean ok, String result, String output, String error) {
+        boolean timedOut() {
+            return !ok && error.startsWith(TIMED_OUT);
+        }
+    }
+
+    private static final String TIMED_OUT = "Timed out after ";
 
     void start() throws Exception {
         // The SDK finds its JSON mapper with ServiceLoader on the context class loader, which is not the extension's.
@@ -215,11 +222,16 @@ class DriverServer {
         return evaluateAsync(code, timeout).join();
     }
 
+    CompletableFuture<Evaluation> evaluateAsync(String code, double timeout) {
+        return evaluateAsync(code, timeout, t -> {});
+    }
+
     /**
      * Starts evaluating Groovy on its own thread, interrupted after {@code timeout} seconds, and returns its outcome
-     * once it ends or times out. The caller may stop waiting for it while it keeps running.
+     * once it ends or times out. The caller may stop waiting for it while it keeps running. {@code starting} is given
+     * the thread before it starts.
      */
-    CompletableFuture<Evaluation> evaluateAsync(String code, double timeout) {
+    CompletableFuture<Evaluation> evaluateAsync(String code, double timeout, Consumer<Thread> starting) {
         var output = new StringWriter();
         var out = new PrintWriter(output, true);
         var done = new CompletableFuture<Evaluation>();
@@ -239,11 +251,12 @@ class DriverServer {
             }
         }, "qupath-gui-driver-eval");
         worker.setDaemon(true);
+        starting.accept(worker);
         worker.start();
         // orTimeout drops its timer when the script ends first, so the timer does not keep the output alive.
         return done.orTimeout((long) (timeout * 1000), TimeUnit.MILLISECONDS).exceptionally(t -> {
             worker.interrupt();
-            return new Evaluation(false, "null", output.toString(), "Timed out after " + timeout + "s");
+            return new Evaluation(false, "null", output.toString(), TIMED_OUT + timeout + "s");
         });
     }
 
