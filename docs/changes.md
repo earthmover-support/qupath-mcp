@@ -2,9 +2,15 @@
 
 ## Unreleased
 
-### Scripts
+### If you're upgrading from 0.3.1
 
-- **A script waiting on a dialog returns at once.** When a `qupath_run_groovy` script opens a modal dialog, such as the question `Commands.distanceToAnnotations2D` asks, and the dialog stays open for half a second, the call returns `The script is still running, and "<title>" opened while it ran and may be waiting for an answer`, with the dialog's outline. It used to wait until `timeout_s`, or 50 s, without naming the dialog. The script keeps running, and its output and result come with a later call ([#16](https://github.com/earthmover-support/qupath-mcp/issues/16)).
+- **`qupath_wait` can return `Not yet: …` before its timeout** when a dialog opens that may be waiting for an answer. A prompt that treats `Not yet` as "keep waiting" should answer the dialog first.
+- **The native-dialog message ends differently**, with `To avoid one, pass a path: qupath_open(path_or_uri) for an image, or a path in your script instead of a file prompt.` Anything that matched the old text needs updating.
+
+### Dialogs
+
+- **A call stuck behind a dialog returns at once.** When a modal dialog opens during a `qupath_run_groovy` script or a `qupath_wait`, such as the question `Commands.distanceToAnnotations2D` asks, and stays open for half a second, the call returns, naming the dialog and outlining it. A native file chooser a script opens returns the same way, saying the person has to close it. Both calls used to wait until `timeout_s`, or 50 s, without naming the dialog ([#16](https://github.com/earthmover-support/qupath-mcp/issues/16)). The script keeps running, and its output and result come with a later call. QuPath's **Progress** window, and any dialog with a running progress bar, doesn't count.
+- **A script's early return says when it stops.** It ends `It stops at timeout_s, in N s.` A script that times out while its dialog is still open says so, since answering the dialog then reaches nothing.
 
 ## 0.3.1
 

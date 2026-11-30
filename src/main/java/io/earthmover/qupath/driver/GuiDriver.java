@@ -192,7 +192,8 @@ public class GuiDriver {
     }
 
     private static final String NATIVE_DIALOG = "A native dialog, usually a file chooser, is open in QuPath; no tool can "
-            + "see or use it. Ask the person to close it; to avoid one, use qupath_open(path_or_uri) or qupath_run_groovy.";
+            + "see or use it. Ask the person to close it. To avoid one, pass a path: qupath_open(path_or_uri) for an image, or a "
+            + "path in your script instead of a file prompt.";
 
     /** Classes on the FX thread's stack while it shows a native dialog, which only the person can close. */
     private static final List<String> NATIVE_DIALOG_CLASSES = List.of("com.sun.glass.ui.CommonDialogs", "java.awt.FileDialog");
@@ -463,10 +464,69 @@ public class GuiDriver {
         return out;
     }
 
-    /** Modal stages showing now that were not in {@code before}; null if the FX thread does not answer within 300 ms. */
-    List<Window> modalsOpenedSince(List<Window> before) throws Exception {
-        return fxWithin(300, () -> showingStages().stream()
-                .filter(w -> !before.contains(w) && ((Stage) w).getModality() != Modality.NONE).toList());
+    /**
+     * Watches, for one tool call, for what may be waiting for an answer: a native dialog, or a modal dialog not showing
+     * progress that opened after the watch began. Either has to stay half a second, so a dialog that only flashes up
+     * while work runs is let pass.
+     */
+    final class AnswerWatch {
+        /** A title substring of dialogs the caller is itself watching, which are not reported; or null. */
+        private final String own;
+        /** The windows when the watch began, or null until the FX thread has answered. */
+        private List<Window> before;
+        private long since;
+
+        AnswerWatch(String own) throws Exception {
+            this.own = own;
+            before = fxWithin(300, () -> List.copyOf(Window.getWindows()));
+        }
+
+        /**
+         * One or two sentences on what has been waiting for an answer for half a second, then the outline of each
+         * window opened since the watch began; null while nothing has.
+         */
+        String poll() throws Exception {
+            var thread = fxThread;
+            boolean nativeOpen = thread != null
+                    && nativeDialog(Stream.of(thread.getStackTrace()).map(StackTraceElement::getClassName));
+            var dialogs = nativeOpen ? null : fxWithin(300, this::questions);
+            if (!nativeOpen && (dialogs == null || dialogs.isEmpty())) {
+                since = 0;
+                return null;
+            }
+            if (since == 0)
+                since = System.nanoTime();
+            if (System.nanoTime() - since < 400_000_000L)
+                return null;
+            if (nativeOpen)
+                return NATIVE_DIALOG;
+            return "%s opened and may be waiting for an answer; qupath_click answers it.\n\n%s".formatted(
+                    titles(dialogs), openedSince(before).strip());
+        }
+
+        /**
+         * Modal dialogs not showing progress that opened since the watch began and are showing now; empty if there are
+         * none or the FX thread does not answer within 300 ms.
+         */
+        List<Window> stillOpen() throws Exception {
+            return Objects.requireNonNullElse(fxWithin(300, this::questions), List.of());
+        }
+
+        /** Call on the FX thread. */
+        private List<Window> questions() {
+            if (before == null) {
+                before = List.copyOf(Window.getWindows());
+                return List.of();
+            }
+            return showingStages().stream().filter(w -> !before.contains(w) && ((Stage) w).getModality() != Modality.NONE
+                    && !"Progress".equals(titleOf(w)) && (w.getScene() == null || !activeProgress(w.getScene().getRoot()))
+                    && (own == null || !titleOf(w).contains(own))).toList();
+        }
+    }
+
+    /** Each window's title in quotes, separated by commas. */
+    static String titles(List<Window> windows) {
+        return windows.stream().map(w -> "\"" + titleOf(w) + "\"").collect(Collectors.joining(", "));
     }
 
     /** Showing stages, which leaves out tooltips, popups and context menus. Call on the FX thread. */

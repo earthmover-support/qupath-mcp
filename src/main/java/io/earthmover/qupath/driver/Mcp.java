@@ -152,9 +152,10 @@ class Mcp {
                             boolean gone = Boolean.TRUE.equals(a.get("gone"));
                             long deadline = System.nanoTime() + (long) (Math.min(timeout, CALL_LIMIT_S) * 1e9);
                             List<Window> before = null;
+                            var watch = driver.new AnswerWatch(str(a, "window"));
                             while (true) {
                                 // A task running on the FX thread leaves nothing readable until it ends, so the wait
-                                // goes on; only a native dialog, which the person has to close, ends it early.
+                                // goes on; only a dialog that may be waiting for an answer ends it early.
                                 String all = null;
                                 GuiDriver.UiBusy busy = null;
                                 try {
@@ -168,6 +169,9 @@ class Mcp {
                                     busy = e;
                                 }
                                 boolean done = all != null && all.contains(text) != gone;
+                                var waiting = done ? null : watch.poll();
+                                if (waiting != null)
+                                    return text("Not yet: '%s' is still %s. %s".formatted(text, gone ? "there" : "missing", waiting));
                                 if (done || System.nanoTime() >= deadline) {
                                     if (!done && timeout > CALL_LIMIT_S)
                                         return text(("Not yet: after %.0f s, '%s' is still %s. This call returns before MCP "
@@ -510,43 +514,55 @@ class Mcp {
     }
 
     /**
-     * Runs a script and returns its outcome, or returns early, leaving the script running, when a modal dialog it may be
-     * waiting on opens or when the call reaches {@link #CALL_LIMIT_S}.
+     * Runs a script and returns its outcome, or returns early, leaving the script running, when something may be waiting
+     * for an answer or when the call reaches {@link #CALL_LIMIT_S}. A script blocked on a question would otherwise hold
+     * the call until timeout_s.
      */
     private String runGroovy(String code, double timeout) throws Exception {
-        var before = driver.fxWithin(300, () -> List.copyOf(Window.getWindows()));
-        var run = server.evaluateAsync(code, timeout);
-        long limit = System.nanoTime() + (long) (CALL_LIMIT_S * 1e9);
-        boolean dialogBefore = false;
+        var watch = driver.new AnswerWatch(null);
+        long start = System.nanoTime();
+        var run = server.evaluateAsync(code, timeout).thenApply(r -> noteLeftOpen(r, watch));
         while (true) {
             try {
                 return scriptText(run.get(500, TimeUnit.MILLISECONDS));
             } catch (TimeoutException e) {
-                // A script blocked on a dialog's question would otherwise hold the call until timeout_s. The dialog has
-                // to be there on two polls in a row, so one that only flashes up while the script works is let pass.
-                var dialogs = before == null ? null : driver.modalsOpenedSince(before);
-                boolean dialog = dialogs != null && !dialogs.isEmpty();
-                if (dialog && dialogBefore) {
-                    var titles = dialogs.stream().map(w -> "\"" + GuiDriver.titleOf(w) + "\"").collect(Collectors.joining(", "));
-                    return handOff(run, ("The script is still running, and %s opened while it ran and may be waiting for an "
-                            + "answer; qupath_click answers it.\n\n%s").formatted(titles, driver.openedSince(before).strip()));
-                }
-                dialogBefore = dialog;
-                if (timeout > CALL_LIMIT_S && System.nanoTime() >= limit)
-                    return handOff(run, ("The script is still running after %.0f s, so this call returns before MCP clients "
-                            + "give up on it. It runs for up to timeout_s.").formatted(CALL_LIMIT_S));
+                double elapsed = (System.nanoTime() - start) / 1e9;
+                var waiting = watch.poll();
+                if (waiting != null)
+                    return handOff(run, "The script is still running. " + waiting, timeout - elapsed);
+                if (timeout > CALL_LIMIT_S && elapsed >= CALL_LIMIT_S)
+                    return handOff(run, "The script is still running after %.0f s, so this call returns before MCP clients give up on it."
+                            .formatted(CALL_LIMIT_S), timeout - elapsed);
             }
         }
     }
 
     /** {@code message}, after leaving {@code run} for the calling session to collect once it ends. */
-    private String handOff(CompletableFuture<DriverServer.Evaluation> run, String message) {
+    private String handOff(CompletableFuture<DriverServer.Evaluation> run, String message, double secondsLeft) {
         var seen = current.get();
         synchronized (seen) {
             seen.scripts.add(run);
         }
-        return message + ("\n\nIts output and result come with your first call after it ends, and qupath_wait "
-                + "text=\"%s\" gone=true waits for it.").formatted(GuiDriver.COMMAND_RUNNING);
+        return message + ("\n\nIt stops at timeout_s, in %.0f s. Its output and result come with your first call after it "
+                + "ends, and qupath_wait text=\"%s\" gone=true waits for it.").formatted(Math.max(0, secondsLeft),
+                GuiDriver.COMMAND_RUNNING);
+    }
+
+    /** {@code r}, saying so when the script timed out while a dialog that opened as it ran is still open. */
+    private DriverServer.Evaluation noteLeftOpen(DriverServer.Evaluation r, GuiDriver.AnswerWatch watch) {
+        if (!r.timedOut())
+            return r;
+        try {
+            var open = watch.stillOpen();
+            if (open.isEmpty())
+                return r;
+            // One line, because a script's error is cut to its first line and the lines naming the script.
+            return new DriverServer.Evaluation(false, r.result(), r.output(), r.error()
+                    + "; %s, which opened while it ran, is still open, and an answer no longer reaches the script."
+                    .formatted(GuiDriver.titles(open)));
+        } catch (Exception e) {
+            return r;
+        }
     }
 
     /** A script's println output and result; its error is thrown. */

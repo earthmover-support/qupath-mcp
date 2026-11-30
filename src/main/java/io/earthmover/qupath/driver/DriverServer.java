@@ -52,7 +52,13 @@ class DriverServer {
         this.port = port;
     }
 
-    record Evaluation(boolean ok, String result, String output, String error) {}
+    record Evaluation(boolean ok, String result, String output, String error) {
+        boolean timedOut() {
+            return !ok && error.startsWith(TIMED_OUT);
+        }
+    }
+
+    private static final String TIMED_OUT = "Timed out after ";
 
     void start() throws Exception {
         // The SDK finds its JSON mapper with ServiceLoader on the context class loader, which is not the extension's.
@@ -243,7 +249,7 @@ class DriverServer {
         // orTimeout drops its timer when the script ends first, so the timer does not keep the output alive.
         return done.orTimeout((long) (timeout * 1000), TimeUnit.MILLISECONDS).exceptionally(t -> {
             worker.interrupt();
-            return new Evaluation(false, "null", output.toString(), "Timed out after " + timeout + "s");
+            return new Evaluation(false, "null", output.toString(), TIMED_OUT + timeout + "s");
         });
     }
 
