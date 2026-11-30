@@ -521,7 +521,8 @@ class Mcp {
     private String runGroovy(String code, double timeout) throws Exception {
         var watch = driver.new AnswerWatch(null);
         long start = System.nanoTime();
-        var run = server.evaluateAsync(code, timeout).thenApply(r -> noteLeftOpen(r, watch));
+        // Async, so that on a timeout the FX round trip in noteLeftOpen does not hold up the JDK's shared timer thread.
+        var run = server.evaluateAsync(code, timeout, watch::script).thenApplyAsync(r -> noteLeftOpen(r, watch));
         while (true) {
             try {
                 return scriptText(run.get(500, TimeUnit.MILLISECONDS));
@@ -529,34 +530,44 @@ class Mcp {
                 double elapsed = (System.nanoTime() - start) / 1e9;
                 var waiting = watch.poll();
                 if (waiting != null)
-                    return handOff(run, "The script is still running. " + waiting, timeout - elapsed);
+                    return handOff(run, "The script is still running. " + waiting, timeout - elapsed, "after the dialog closes, ");
                 if (timeout > CALL_LIMIT_S && elapsed >= CALL_LIMIT_S)
                     return handOff(run, "The script is still running after %.0f s, so this call returns before MCP clients give up on it."
-                            .formatted(CALL_LIMIT_S), timeout - elapsed);
+                            .formatted(CALL_LIMIT_S), timeout - elapsed, "");
             }
         }
     }
 
-    /** {@code message}, after leaving {@code run} for the calling session to collect once it ends. */
-    private String handOff(CompletableFuture<DriverServer.Evaluation> run, String message, double secondsLeft) {
+    /**
+     * {@code message}, after leaving {@code run} for the calling session to collect once it ends. {@code when} says when
+     * waiting for it is worth it: a wait started while the script's dialog is open would just wait out its timeout.
+     */
+    private String handOff(CompletableFuture<DriverServer.Evaluation> run, String message, double secondsLeft, String when) {
         var seen = current.get();
         synchronized (seen) {
             seen.scripts.add(run);
         }
         return message + ("\n\nIt stops at timeout_s, in %.0f s. Its output and result come with your first call after it "
-                + "ends, and qupath_wait text=\"%s\" gone=true waits for it.").formatted(Math.max(0, secondsLeft),
+                + "ends; %squpath_wait text=\"%s\" gone=true waits for it.").formatted(Math.max(0, secondsLeft), when,
                 GuiDriver.COMMAND_RUNNING);
     }
 
-    /** {@code r}, saying so when the script timed out while a dialog that opened as it ran is still open. */
+    /**
+     * {@code r}, saying so when the script timed out while a native dialog, or a dialog that opened as it ran, is still
+     * open.
+     */
     private DriverServer.Evaluation noteLeftOpen(DriverServer.Evaluation r, GuiDriver.AnswerWatch watch) {
         if (!r.timedOut())
             return r;
         try {
+            // One line, because a script's error is cut to its first line and the lines naming the script.
+            if (watch.nativeOpen())
+                return new DriverServer.Evaluation(false, r.result(), r.output(), r.error()
+                        + "; a native dialog is still open in QuPath, and closing it no longer reaches the script. Ask the "
+                        + "person to close it.");
             var open = watch.stillOpen();
             if (open.isEmpty())
                 return r;
-            // One line, because a script's error is cut to its first line and the lines naming the script.
             return new DriverServer.Evaluation(false, r.result(), r.output(), r.error()
                     + "; %s, which opened while it ran, is still open, and an answer no longer reaches the script."
                     .formatted(GuiDriver.titles(open)));

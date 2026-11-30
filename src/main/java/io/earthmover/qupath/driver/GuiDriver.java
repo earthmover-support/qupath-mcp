@@ -466,42 +466,58 @@ public class GuiDriver {
 
     /**
      * Watches, for one tool call, for what may be waiting for an answer: a native dialog, or a modal dialog not showing
-     * progress that opened after the watch began. Either has to stay half a second, so a dialog that only flashes up
-     * while work runs is let pass.
+     * progress that opened after the watch began. Either has to be there on two polls in a row, which callers make at
+     * least half a second apart, so a dialog that only flashes up while work runs is let pass. When the call runs a
+     * script, a modal dialog counts only while the script is blocked, as it is on a question it asked; a script that
+     * opened a dialog and goes on working, to fill it in and close it itself, is not waiting for anyone.
      */
     final class AnswerWatch {
         /** A title substring of dialogs the caller is itself watching, which are not reported; or null. */
         private final String own;
-        /** The windows when the watch began, or null until the FX thread has answered. */
-        private List<Window> before;
-        private long since;
+        /** The windows when the watch began, or null until the FX thread has run the watch's first task. */
+        private volatile List<Window> before;
+        /** The thread running the call's script, or null for a call that runs none. */
+        private volatile Thread script;
+        private List<Window> last = List.of();
+        private boolean lastNative;
 
         AnswerWatch(String own) throws Exception {
             this.own = own;
-            before = fxWithin(300, () -> List.copyOf(Window.getWindows()));
+            // Queued ahead of the FX work the call goes on to start, so a dialog that work opens is never in `before`,
+            // even when the FX thread is too busy to answer now.
+            fxWithin(300, () -> before = List.copyOf(Window.getWindows()));
+        }
+
+        /** Counts modal dialogs only while {@code thread} is blocked. */
+        void script(Thread thread) {
+            script = thread;
         }
 
         /**
-         * One or two sentences on what has been waiting for an answer for half a second, then the outline of each
+         * One or two sentences on what has been waiting for an answer since the previous poll, then the outline of each
          * window opened since the watch began; null while nothing has.
          */
         String poll() throws Exception {
-            var thread = fxThread;
-            boolean nativeOpen = thread != null
-                    && nativeDialog(Stream.of(thread.getStackTrace()).map(StackTraceElement::getClassName));
-            var dialogs = nativeOpen ? null : fxWithin(300, this::questions);
-            if (!nativeOpen && (dialogs == null || dialogs.isEmpty())) {
-                since = 0;
-                return null;
-            }
-            if (since == 0)
-                since = System.nanoTime();
-            if (System.nanoTime() - since < 400_000_000L)
-                return null;
+            boolean nativeOpen = nativeOpen();
+            boolean wasNative = lastNative;
+            lastNative = nativeOpen;
             if (nativeOpen)
-                return NATIVE_DIALOG;
+                return wasNative ? NATIVE_DIALOG : null;
+            var worker = script;
+            List<Window> dialogs = worker != null && !blocked(worker) ? null : fxWithin(300, this::questions);
+            dialogs = dialogs == null ? List.of() : dialogs;
+            var held = dialogs.stream().filter(last::contains).toList();
+            last = dialogs;
+            if (held.isEmpty())
+                return null;
             return "%s opened and may be waiting for an answer; qupath_click answers it.\n\n%s".formatted(
-                    titles(dialogs), openedSince(before).strip());
+                    titles(held), openedSince(before).strip());
+        }
+
+        /** Whether the FX thread is showing a native dialog, which only the person can close. */
+        boolean nativeOpen() {
+            var thread = fxThread;
+            return thread != null && nativeDialog(Stream.of(thread.getStackTrace()).map(StackTraceElement::getClassName));
         }
 
         /**
@@ -514,14 +530,26 @@ public class GuiDriver {
 
         /** Call on the FX thread. */
         private List<Window> questions() {
-            if (before == null) {
-                before = List.copyOf(Window.getWindows());
+            var before = this.before;
+            if (before == null)
                 return List.of();
-            }
             return showingStages().stream().filter(w -> !before.contains(w) && ((Stage) w).getModality() != Modality.NONE
                     && !"Progress".equals(titleOf(w)) && (w.getScene() == null || !activeProgress(w.getScene().getRoot()))
                     && (own == null || !titleOf(w).contains(own))).toList();
         }
+    }
+
+    /**
+     * Whether {@code thread} is parked or waiting rather than running or sleeping. A script that asked a question is
+     * parked until the FX thread hands back the answer; one that polls for a window, as waitFor does, sleeps between
+     * looks.
+     */
+    private static boolean blocked(Thread thread) {
+        var state = thread.getState();
+        if (state != Thread.State.WAITING && state != Thread.State.TIMED_WAITING)
+            return false;
+        return Stream.of(thread.getStackTrace()).limit(3)
+                .noneMatch(f -> "java.lang.Thread".equals(f.getClassName()) && f.getMethodName().startsWith("sleep"));
     }
 
     /** Each window's title in quotes, separated by commas. */
