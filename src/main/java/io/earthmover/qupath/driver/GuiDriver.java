@@ -76,6 +76,7 @@ import javafx.scene.input.KeyCodeCombination;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
+import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.stage.Window;
 import javafx.stage.WindowEvent;
@@ -460,6 +461,12 @@ public class GuiDriver {
         });
         noteOutlined(opened);
         return out;
+    }
+
+    /** Modal stages showing now that were not in {@code before}; null if the FX thread does not answer within 300 ms. */
+    List<Window> modalsOpenedSince(List<Window> before) throws Exception {
+        return fxWithin(300, () -> showingStages().stream()
+                .filter(w -> !before.contains(w) && ((Stage) w).getModality() != Modality.NONE).toList());
     }
 
     /** Showing stages, which leaves out tooltips, popups and context menus. Call on the FX thread. */

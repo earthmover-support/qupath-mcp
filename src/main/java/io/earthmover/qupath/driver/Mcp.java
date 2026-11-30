@@ -82,22 +82,7 @@ class Mcp {
                         """
                         {"code":{"type":"string"},"timeout_s":{"description":"Seconds before giving up","type":"number","default":60}}""", "code", a -> {
                             driver.indicator.note("running script…");
-                            double timeout = num(a, "timeout_s", 60);
-                            var run = server.evaluateAsync(str(a, "code"), timeout);
-                            if (timeout <= CALL_LIMIT_S)
-                                return text(scriptText(run.join()));
-                            try {
-                                return text(scriptText(run.get((long) (CALL_LIMIT_S * 1000), TimeUnit.MILLISECONDS)));
-                            } catch (TimeoutException e) {
-                                var seen = current.get();
-                                synchronized (seen) {
-                                    seen.scripts.add(run);
-                                }
-                                return text(("The script is still running after %.0f s, so this call returns before MCP clients "
-                                        + "give up on it. It runs for up to timeout_s; its output and result come with your first "
-                                        + "call after it ends, and qupath_wait text=\"%s\" gone=true waits for it.").formatted(
-                                        CALL_LIMIT_S, GuiDriver.COMMAND_RUNNING));
-                            }
+                            return text(runGroovy(str(a, "code"), num(a, "timeout_s", 60)));
                         }),
                 tool("qupath_menu", """
                         Fire a menu item such as "Analyze>Cell detection>Cell detection"; returns the action result. A check \
@@ -522,6 +507,46 @@ class Mcp {
         return content.stream().map(c -> c instanceof TextContent t ? t.text()
                 : c instanceof ImageContent i ? "[image " + i.mimeType() + ", " + i.data().length() + " base64 chars]"
                 : "[" + c.type() + "]").collect(Collectors.joining("\n"));
+    }
+
+    /**
+     * Runs a script and returns its outcome, or returns early, leaving the script running, when a modal dialog it may be
+     * waiting on opens or when the call reaches {@link #CALL_LIMIT_S}.
+     */
+    private String runGroovy(String code, double timeout) throws Exception {
+        var before = driver.fxWithin(300, () -> List.copyOf(Window.getWindows()));
+        var run = server.evaluateAsync(code, timeout);
+        long limit = System.nanoTime() + (long) (CALL_LIMIT_S * 1e9);
+        boolean dialogBefore = false;
+        while (true) {
+            try {
+                return scriptText(run.get(500, TimeUnit.MILLISECONDS));
+            } catch (TimeoutException e) {
+                // A script blocked on a dialog's question would otherwise hold the call until timeout_s. The dialog has
+                // to be there on two polls in a row, so one that only flashes up while the script works is let pass.
+                var dialogs = before == null ? null : driver.modalsOpenedSince(before);
+                boolean dialog = dialogs != null && !dialogs.isEmpty();
+                if (dialog && dialogBefore) {
+                    var titles = dialogs.stream().map(w -> "\"" + GuiDriver.titleOf(w) + "\"").collect(Collectors.joining(", "));
+                    return handOff(run, ("The script is still running, and %s opened while it ran and may be waiting for an "
+                            + "answer; qupath_click answers it.\n\n%s").formatted(titles, driver.openedSince(before).strip()));
+                }
+                dialogBefore = dialog;
+                if (timeout > CALL_LIMIT_S && System.nanoTime() >= limit)
+                    return handOff(run, ("The script is still running after %.0f s, so this call returns before MCP clients "
+                            + "give up on it. It runs for up to timeout_s.").formatted(CALL_LIMIT_S));
+            }
+        }
+    }
+
+    /** {@code message}, after leaving {@code run} for the calling session to collect once it ends. */
+    private String handOff(CompletableFuture<DriverServer.Evaluation> run, String message) {
+        var seen = current.get();
+        synchronized (seen) {
+            seen.scripts.add(run);
+        }
+        return message + ("\n\nIts output and result come with your first call after it ends, and qupath_wait "
+                + "text=\"%s\" gone=true waits for it.").formatted(GuiDriver.COMMAND_RUNNING);
     }
 
     /** A script's println output and result; its error is thrown. */

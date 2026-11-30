@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+### Scripts
+
+- **A script waiting on a dialog returns at once.** When a `qupath_run_groovy` script opens a modal dialog, such as the question `Commands.distanceToAnnotations2D` asks, and the dialog stays open for half a second, the call returns `The script is still running, and "<title>" opened while it ran and may be waiting for an answer`, with the dialog's outline. It used to wait until `timeout_s`, or 50 s, without naming the dialog. The script keeps running, and its output and result come with a later call ([#16](https://github.com/earthmover-support/qupath-mcp/issues/16)).
+
 ## 0.3.1
 
 ### If you're upgrading from 0.3.0
