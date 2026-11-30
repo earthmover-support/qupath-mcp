@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.3.2
 
 ### If you're upgrading from 0.3.1
 
